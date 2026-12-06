@@ -1,4 +1,4 @@
-﻿param($sourceId, $managedEntityId, $DiscoveriesJson)
+﻿param($sourceId, $managedEntityId, $DiscoveriesJson, $ModuleTimeoutSeconds = 0)
 
 #=================================================================================
 # Squared Up Enterprise Application Monitoring
@@ -18,15 +18,12 @@ $installDirectory = $setupKey.GetValue("InstallDirectory") | Split-Path -ErrorAc
 $psmPath = "$installdirectory\Powershell\OperationsManager\OperationsManager.psm1"
 Import-Module $psmPath -ErrorAction SilentlyContinue
 
-# Belt and braces - do it the old-fashioned way also (liberal use of -ErrorAction SilentlyContinue
-# means that this should not cause any problems.)
-Add-PSSnapin Microsoft.EnterpriseManagement.OperationsManager.Client -ErrorAction SilentlyContinue
-
 # Constants
 #=================================================================================
 $ScriptName = "SquaredUp.EAM.Discovery.ps1"
 $EventID = "8011"
 $ErrorEventID = "8012"
+$TimeBudgetReserveSeconds = 60
 #=================================================================================
 
 # Logging
@@ -36,8 +33,8 @@ function Write-ErrorLog {
         $message
     )
 
+	# No pipeline output here: it would become the calling function's return value.
 	$SCRIPT:momapi.LogScriptEvent($ScriptName,$ErrorEventID,1,"eaId='$eaId' '$eaDisplayName' `n $message")
-	'Write-ErrorLog called: $ScriptName={0}, $ErrorEventID]{1}, $eaId={2}, $eaDisplayName={3}, $message="{4}"' -f $ScriptName, $ErrorEventID, $eaId, $eaDisplayName, $message
 }
 
 function Write-InfoLog{
@@ -46,9 +43,6 @@ function Write-InfoLog{
 	)
 
 	$SCRIPT:momapi.LogScriptEvent($ScriptName, $EventID, 0, "eaId='$eaId' '$eaDisplayName' `n  $message")
-	#'Write-InfoLog called: $ScriptName={0}, $EventID]{1}, $eaId={2}, $eaDisplayName={3}, $message="{4}"' -f $ScriptName, $EventID, $eaId, $eaDisplayName, $message
-
-
 }
 #=================================================================================
 
@@ -59,80 +53,171 @@ $whoami = whoami
 $SCRIPT:momapi = New-Object -ComObject 'MOM.ScriptAPI'
 $SCRIPT:momapi.LogScriptEvent($ScriptName,$EventID,0,"`n Script is starting. `n Running as ($whoami).")
 $discoveryData = $SCRIPT:momapi.CreateDiscoveryData(0, $sourceId, $managedEntityId)
-$discoveries = $DiscoveriesJson | ConvertFrom-Json
 $objInstancesByInstanceId = @{}
 
-# Get name of the EA we are running against
-#=================================================================================
-$eaId = "unknown"
-$eaDisplayName = "unknown"
-try {
-	$EA = Get-SCOMClassInstance -id $managedEntityId
-	$eaDisplayName = $EA.DisplayName
+# Discovery data is a snapshot: anything left out is deleted. If the snapshot can't be
+# built completely, return nothing so SCOM keeps the last good one.
+$SCRIPT:noSubmitMessage = "Discovery data not submitted; the last successful discovery is kept."
+$SCRIPT:sdkLookupFailures = 0
+$SCRIPT:hostingWalkObjects = @()
 
+# Hosting-walk caches; relationship types and classes don't change during a run.
+$SCRIPT:isHostingRelationshipCache = @{}
+$SCRIPT:classCache = @{}
+
+$eaId = $managedEntityId
+$eaDisplayName = "unknown"
+
+# Check the OperationsManager module loaded
+#=================================================================================
+if (-not (Get-Command -Name Get-SCOMClassInstance -ErrorAction SilentlyContinue)) {
+	Write-ErrorLog "The OperationsManager PowerShell module could not be loaded from '$psmPath'. $noSubmitMessage"
+	return
+}
+
+# Parse the discovery definition
+#=================================================================================
+try {
+	$discoveries = $DiscoveriesJson | ConvertFrom-Json -ErrorAction Stop
+	if (-not $discoveries) { throw "DiscoveriesJson is empty" }
+} catch {
+	Write-ErrorLog "DiscoveriesJson could not be parsed, error '$_'. $noSubmitMessage"
+	return
+}
+
+# Get the EA's name. This is also the SDK connectivity check: the EA must exist.
+#=================================================================================
+try {
+	$EA = Get-SCOMClassInstance -Id $managedEntityId -ErrorAction Stop
+	if (-not $EA) { throw "no object returned" }
+	$eaDisplayName = $EA.DisplayName
 }
 catch {
-	Write-ErrorLog "EA class instance not found, error thrown '$_'"
+	Write-ErrorLog "Could not read the Enterprise Application from the SCOM SDK, error '$_'. $noSubmitMessage"
+	return
 }
 
-
-# Check SDK connectivity by logging the names of management servers
-#=================================================================================
-$msClsId = "9189a49e-b2de-cab0-2e4f-4925b68e335d"
-$msInsts = Get-SCOMClassInstance -Class (Get-SCOMClass -Id $msClsId)
-$msInstsNames = $msInsts | %{ $_.DisplayName }
-Write-InfoLog "Management Server pool: [`"$([string]::Join('", "', @($msInstsNames)))`"]"
 
 #=================================================================================
 
 # Functions
 #=================================================================================
-#
-# Get one level of SCOM hosting information for a SCOM object
-#
-function Get-ScomHostingParentInfo {
-    param (
-        $obj
-    )
 
-    $result = $null
+function Get-CachedClass {
+	param($classId)
 
-	$relInsts = @()
-	try {
-		$relInsts = @(Get-SCRelationshipInstance -TargetInstance $obj | Where-Object { -not $_.IsDeleted } )
-	} catch {
-		Write-ErrorLog "Get-SCRelationshipInstance -TargetInstance '$($obj.Id)' threw '$_'"
+	if (-not $SCRIPT:classCache.ContainsKey($classId)) {
+		$cls = Get-SCOMClass -Id $classId -ErrorAction Stop
+		if (-not $cls) { throw "Get-SCOMClass -Id '$classId' returned nothing" }
+		$SCRIPT:classCache[$classId] = $cls
 	}
+	return $SCRIPT:classCache[$classId]
+}
 
-    foreach ($relInst in $relInsts) {
-		# Check if it's a hosting relationship
+#
+# Is this relationship type System.Hosting, or derived from it?
+#
+function Test-IsHostingRelationship {
+	param($relationshipId)
+
+	if (-not $SCRIPT:isHostingRelationshipCache.ContainsKey($relationshipId)) {
 		$isHosting = $false
-		try {
-			$relCls = Get-SCRelationship -Id $relInst.RelationshipId
-		} catch {
-			Write-ErrorLog "1st Get-SCRelationship -Id '$($relInst.RelationshipId)' threw '$_'"
-			return $null
+		$relCls = Get-SCRelationship -Id $relationshipId -ErrorAction Stop
+		if (-not $relCls) { throw "Get-SCRelationship -Id '$relationshipId' returned nothing" }
+		while ($relCls) {
+			if ($relCls.Name -eq "System.Hosting") { $isHosting = $true; break }
+			if (-not $relCls.Base) { break }
+			$baseId = $relCls.Base.Id
+			$relCls = Get-SCRelationship -Id $baseId -ErrorAction Stop
+			if (-not $relCls) { throw "Get-SCRelationship -Id '$baseId' returned nothing" }
 		}
-		do {
-			if ($relCls.Name -eq "System.Hosting") { $isHosting = $true; }
-			try {
-				$relCls = Get-SCRelationship -Id $relCls.Base.Id
-			} catch {
-				Write-ErrorLog "2nd Get-SCRelationship -Id '$($relCls.Base.Id)' threw '$_'"
-				return $null
+		$SCRIPT:isHostingRelationshipCache[$relationshipId] = $isHosting
+	}
+	return $SCRIPT:isHostingRelationshipCache[$relationshipId]
+}
+
+#
+# Get an object's hosting parent, or $null if it is unhosted
+#
+function Get-HostingParent {
+	param($obj)
+
+	$relInsts = @(Get-SCRelationshipInstance -TargetInstance $obj -ErrorAction Stop | Where-Object { -not $_.IsDeleted })
+	foreach ($relInst in $relInsts) {
+		if (Test-IsHostingRelationship $relInst.RelationshipId) {
+			$parent = Get-SCOMClassInstance -Id $relInst.SourceObject.Id -ErrorAction Stop
+			if (-not $parent) { throw "Hosting parent '$($relInst.SourceObject.Id)' of '$($obj.Id)' could not be read" }
+			return $parent
+		}
+	}
+	return $null
+}
+
+#
+# Read each hosting level's keys from that level's own object. Fallback for hosted objects
+# that return null for a host key, e.g. APM's WCFWebServiceComponent (PR #5).
+#
+function Get-KeyValuesByHostingWalk {
+	param($obj)
+
+	$keyValues = @()
+	$inst = $obj
+	while ($inst) {
+		$instCl = Get-CachedClass $inst.LeastDerivedNonAbstractManagementPackClassId
+		$cl = $instCl
+		while ($cl) {
+			foreach ($keyProp in $cl.GetKeyProperties()) {
+				$keyValues += [PSCustomObject]@{
+					Property = $keyProp
+					RawValue = $inst."[$($cl.Name)].$($keyProp.Name)".Value
+				}
 			}
-				
-		} while ($relCls.Base -and -not $isHosting)
+			$cl = $cl.GetBaseType()
+		}
+		$parent = Get-HostingParent $inst
+		if (-not $parent -and $instCl.Hosted) {
+			throw "'$($inst.Id)' is of hosted class '$($instCl.Name)' but no hosting parent was found"
+		}
+		$inst = $parent
+	}
+	return $keyValues
+}
 
-		# If so, we can return information about our host to the caller
-        if ($isHosting) {
-            $parent = Get-ScomClassInstance -Id $relInst.SourceObject.Id
-            $result = @{ ParentObj = $parent; RelInst = $relInst }
-            break
-        }
-    }
+function Test-IsEmptyKeyValue {
+	param($value)
 
-    return $result
+	if ($null -eq $value) { return $true }
+	if ($value -is [string]) { return $value.Length -eq 0 }
+	if ($value -is [Guid]) { return $value -eq [Guid]::Empty }
+	return $false
+}
+
+#
+# Key properties of an object and its whole hosting chain, which together identify it in SCOM
+#
+function Get-KeyValues {
+	param($obj)
+
+	try {
+		$keyProps = @($obj.GetProperties() | Where-Object { $_.Key })
+	} catch {
+		throw "GetProperties() on '$($obj.Id)' threw '$_'"
+	}
+	$keyValues = @(foreach ($keyProp in $keyProps) {
+		[PSCustomObject]@{ Property = $keyProp; RawValue = $obj[$keyProp].Value }
+	})
+	# Check raw values: converting a null Guid throws.
+	$emptyKeys = @($keyValues | Where-Object { Test-IsEmptyKeyValue $_.RawValue })
+	if ($emptyKeys.Count -eq 0) {
+		return $keyValues
+	}
+	$emptyKeyNames = ($emptyKeys | ForEach-Object { $_.Property.Name }) -join ", "
+	$SCRIPT:hostingWalkObjects += "'$($obj.Id)' ($($obj.FullName)), empty: $emptyKeyNames"
+	try {
+		return Get-KeyValuesByHostingWalk $obj
+	} catch {
+		throw "Hosting walk for '$($obj.Id)' failed, error '$_'"
+	}
 }
 
 #
@@ -152,13 +237,15 @@ function CreateClassInstanceFromId {
 		Write-ErrorLog "Get-SCOMClassInstance -Id '$($discoveryObject.ObjId)' threw '$_'"
 	}
 	if ($obj) {
-		if ($obj.LeastDerivedNonAbstractMonitoringClassId -or $obj.LeastDerivedNonAbstractMonitoringClassId -eq [Guid]::Empty) {
+		if ($obj.LeastDerivedNonAbstractMonitoringClassId -and $obj.LeastDerivedNonAbstractMonitoringClassId -ne [Guid]::Empty) {
 			$class = $obj.LeastDerivedNonAbstractMonitoringClassId
 		} else {
 			Write-ErrorLog "CreateClassInstanceFromId $($discoveryObject.ObjId) - Got object with ID $($discoveryObject.ObjId) but no sensible value in LeastDerivedNonAbstractMonitoringClassId"
 			return $null
 		}
 	} else {
+		# A deleted object, or the SDK failing; the SDK is re-checked before submitting.
+		$SCRIPT:sdkLookupFailures++
 		Write-ErrorLog "CreateClassInstanceFromId $($discoveryObject.ObjId) - Failed to get object with ID $($discoveryObject.ObjId)"
 		return $null
 	}
@@ -166,41 +253,25 @@ function CreateClassInstanceFromId {
 	# Create the class instance in the discovery data
 	$objDiscoveryInstance = $discoveryData.CreateClassInstance($class)
 
-	# Loop through the object's hosting stack adding key properties at each level
-    $nextInst = $obj
-    while($nextInst) {
-		$inst = $nextInst
-		$instCl = $null
-		try {
-			$instCl = Get-ScomClass -Id $inst.LeastDerivedNonAbstractManagementPackClassId
-		} catch {
-			Write-ErrorLog "Get-ScomClass -Id '$($inst.LeastDerivedNonAbstractManagementPackClassId)' threw '$_'"
+	# Failures throw: a half-built instance can make SCOM reject the whole submission.
+	foreach ($keyValue in (Get-KeyValues $obj)) {
+		$keyProp = $keyValue.Property
+		$propRawValue = $keyValue.RawValue
+		if ($keyProp.SystemType.FullName -eq "System.Guid") {
+			# SCOM requires specific string syntax for GUIDs
+			$propValue = $propRawValue.ToString("b")
+		} elseif ($keyProp.SystemType.FullName -eq "System.Enum") {
+			# For enums, we use the ID GUID in SCOM's preferred notation
+			$propValue = $propRawValue.Id.ToString("b")
+		} else {
+			$propValue = [System.Management.Automation.LanguagePrimitives]::ConvertTo($propRawValue, $keyProp.SystemType)
 		}
-        while ($instCl) {
-            $keyProps = $instCl.GetKeyProperties()
-            foreach ($keyProp in $keyProps) {
-                $propName = "[$($instCl.Name)].$($keyProp.Name)"
-                $propRawValue = $inst."$propName".Value
-                if ($keyProp.SystemType.FullName -eq "System.Guid") {
-                    # SCOM requires specific string syntax for GUIDs
-                    $propValue = $propRawValue.ToString("b")
-                } elseif ($keyProp.SystemType.FullName -eq "System.Enum") {
-                    # For enums, we use the ID GUID in SCOM's preferred notation
-                    $propValue = $propRawValue.Id.ToString("b")
-                } else {
-                    $propValue = [System.Management.Automation.LanguagePrimitives]::ConvertTo($propRawValue, $keyProp.SystemType)
-                }
-                try {
-                    $objDiscoveryInstance.AddProperty($keyProp.Id, $propValue)
-                } catch {
-                    Write-ErrorLog "AddProperty($($keyProp.Id), $propValue) threw '$_'"
-                }
-            }
-            $instCl = $instCl.GetBaseType()
-        }
-        $hostInfo = Get-ScomHostingParentInfo $inst
-        $nextInst = $hostInfo.ParentObj
-    }
+		try {
+			$objDiscoveryInstance.AddProperty($keyProp.Id, $propValue)
+		} catch {
+			throw "AddProperty($($keyProp.Id), $propValue) threw '$_'"
+		}
+	}
 
 	# Return the result
 	return $objDiscoveryInstance
@@ -228,14 +299,33 @@ function CreateClassInstanceFromTypeId {
 # Main
 #=================================================================================
 
+$SCRIPT:incompleteObjects = 0
 try {
+	$TimeBudgetSeconds = ($ModuleTimeoutSeconds -as [int]) - $TimeBudgetReserveSeconds
+	$existingObjectCount = @($discoveries.ExistingObjects).Count
+	$existingObjectsDone = 0
 	foreach ($discoveryObject in $discoveries.ExistingObjects) {
-		# Create a discovery data instance object from the ID of an existing object
-		$objDiscoveryInstance = CreateClassInstanceFromId $discoveryObject $discoveryData
+		# Stop before the module timeout so the failure is logged; a timeout kill isn't.
+		# Existing-object lookups are the only expensive step.
+		$elapsedSeconds = ([DateTime]::UtcNow - $start).TotalSeconds
+		if ($TimeBudgetSeconds -gt 0 -and $elapsedSeconds -gt $TimeBudgetSeconds) {
+			Write-ErrorLog "Time budget of $TimeBudgetSeconds s used after $existingObjectsDone of $existingObjectCount existing objects. $noSubmitMessage"
+			return
+		}
+		$existingObjectsDone++
 
-		# Record instance if required for relationship(s)
-		if ($objDiscoveryInstance -and $discoveryObject.InstanceId) {
-			$objInstancesByInstanceId[$discoveryObject.InstanceId] = $objDiscoveryInstance
+		# Catch per object so every failure is logged before the run stops.
+		try {
+			# Create a discovery data instance object from the ID of an existing object
+			$objDiscoveryInstance = CreateClassInstanceFromId $discoveryObject $discoveryData
+
+			# Record instance if required for relationship(s)
+			if ($objDiscoveryInstance -and $discoveryObject.InstanceId) {
+				$objInstancesByInstanceId[$discoveryObject.InstanceId] = $objDiscoveryInstance
+			}
+		} catch {
+			$SCRIPT:incompleteObjects++
+			Write-ErrorLog "Existing object '$($discoveryObject.ObjId)' ('$($discoveryObject.InstanceId)') could not be built completely, error '$_'"
 		}
 	}
 
@@ -257,17 +347,21 @@ try {
 		if ($objInstancesByInstanceId.ContainsKey($discoveryRelationship.SourceInstanceId) -and
 			$objInstancesByInstanceId.ContainsKey($discoveryRelationship.TargetInstanceId)) {
 
-			# Create a discovered relationship instance
-			$relInstance = $discoveryData.CreateRelationshipInstance($discoveryRelationship.TypeId)
-			$relInstance.Source = $objInstancesByInstanceId[$discoveryRelationship.SourceInstanceId]
-			$relInstance.Target = $objInstancesByInstanceId[$discoveryRelationship.TargetInstanceId]
+			try {
+				# Create a discovered relationship instance
+				$relInstance = $discoveryData.CreateRelationshipInstance($discoveryRelationship.TypeId)
+				$relInstance.Source = $objInstancesByInstanceId[$discoveryRelationship.SourceInstanceId]
+				$relInstance.Target = $objInstancesByInstanceId[$discoveryRelationship.TargetInstanceId]
 
-			# Add any properties
-			foreach ($discoveryProperty in $discoveryRelationship.Properties) {
-				$relInstance.AddProperty($discoveryProperty.PropertyId, $discoveryProperty.Value)
+				# Add any properties
+				foreach ($discoveryProperty in $discoveryRelationship.Properties) {
+					$relInstance.AddProperty($discoveryProperty.PropertyId, $discoveryProperty.Value)
+				}
+
+				$discoveryData.AddInstance($relInstance)
+			} catch {
+				Write-ErrorLog "Relationship '$($discoveryRelationship.SourceInstanceId)' -> '$($discoveryRelationship.TargetInstanceId)' skipped, error '$_'"
 			}
-
-			$discoveryData.AddInstance($relInstance)
 		} else {
 			if (-not $objInstancesByInstanceId.ContainsKey($discoveryRelationship.SourceInstanceId)) {
 				Write-ErrorLog "Relationship missing source '$($discoveryRelationship.SourceInstanceId)'"
@@ -278,7 +372,37 @@ try {
 		}
 	}
 } catch {
-	Write-ErrorLog "Unhandled exception '$_'"
+	Write-ErrorLog "Unhandled exception '$_'. $noSubmitMessage"
+	return
+}
+
+# Don't submit if an existing object couldn't be built
+#=================================================================================
+if ($SCRIPT:incompleteObjects -gt 0) {
+	Write-ErrorLog "$($SCRIPT:incompleteObjects) existing object(s) could not be built completely. $noSubmitMessage"
+	return
+}
+
+# A failed lookup means a deleted object only if the SDK is still healthy; otherwise
+# the snapshot may be missing live objects.
+#=================================================================================
+if ($SCRIPT:sdkLookupFailures -gt 0) {
+	$sdkHealthy = $false
+	try {
+		$sdkHealthy = [bool](Get-SCOMClassInstance -Id $managedEntityId -ErrorAction Stop)
+	} catch {
+		Write-ErrorLog "SDK health re-check threw '$_'"
+	}
+	if (-not $sdkHealthy) {
+		Write-ErrorLog "$($SCRIPT:sdkLookupFailures) SDK lookup(s) failed and the SDK is no longer responding. $noSubmitMessage"
+		return
+	}
+}
+
+# Report objects whose keys came from the hosting walk
+#=================================================================================
+if ($SCRIPT:hostingWalkObjects.Count -gt 0) {
+	Write-InfoLog "Key properties read by hosting walk for $($SCRIPT:hostingWalkObjects.Count) existing object(s): `n $($SCRIPT:hostingWalkObjects -join "`n ")"
 }
 
 # End
