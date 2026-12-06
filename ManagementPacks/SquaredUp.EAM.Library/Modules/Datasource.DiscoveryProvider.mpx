@@ -39,8 +39,14 @@
                     <Name>DiscoveriesJson</Name>
                     <Value>$Config/DiscoveriesJson$</Value>
                   </Parameter>
+                  <!-- Keep equal to TimeoutSeconds below. -->
+                  <Parameter>
+                    <Name>ModuleTimeoutSeconds</Name>
+                    <Value>900</Value>
+                  </Parameter>
                 </Parameters>
-                <TimeoutSeconds>300</TimeoutSeconds>
+                <!-- Hard-coded: a new config element on this public module type would break existing EA MPs. -->
+                <TimeoutSeconds>900</TimeoutSeconds>
               </ProbeAction>
             </MemberModules>
             <Composition>
