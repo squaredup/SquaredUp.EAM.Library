@@ -33,10 +33,10 @@
               <ProbeAction ID="CreatePropertyBag" TypeID="Windows!Microsoft.Windows.PowerShellPropertyBagProbe">
                 <ScriptName>SquaredUp.EAM.Library.WriteAction.ManualAvailability.PublishToChannel.ps1</ScriptName>
                 <ScriptBody>
-                  param($ManagedEntityId, $State, $Description, $SetByUser = "")
+                  param($ManagedEntityId, $State, $Description, $SetByUser = "", $TargetDisplayName = "")
                   $momapi = New-Object -comObject MOM.ScriptAPI
                   $scriptName = "SquaredUp.EAM.Library.WriteAction.ManualAvailability.PublishToChannel.ps1"
-                  $momapi.LogScriptEvent($scriptName,8999,0,"`n Script is starting. `n Attempting to set health state to '$State' with description '$Description' for $Config/TargetDisplayName$")
+                  $momapi.LogScriptEvent($scriptName,8999,0,"`n Script is starting. `n Attempting to set health state to '$State' with description '$Description' for $TargetDisplayName")
                   $bag = $momapi.CreatePropertyBag()
                   $bag.AddValue( "ManagedEntityId", $ManagedEntityId)
                   $bag.AddValue( "State", "$State".ToLower().Trim() )
@@ -61,6 +61,10 @@
                   <Parameter>
                     <Name>SetByUser</Name>
                     <Value>$Config/SetByUser$</Value>
+                  </Parameter>
+                  <Parameter>
+                    <Name>TargetDisplayName</Name>
+                    <Value>$Config/TargetDisplayName$</Value>
                   </Parameter>
                 </Parameters>
                 <TimeoutSeconds>60</TimeoutSeconds>

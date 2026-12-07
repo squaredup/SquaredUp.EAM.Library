@@ -89,7 +89,7 @@
               <WriteAction ID="SetHealthy" TypeID="SquaredUp.EAM.Library.WriteAction.ManualAvailability.LocateManagementServer" >
                 <State>success</State>
                 <Description>$Config/Description$</Description>
-                <SetByUser></SetByUser>
+                <SetByUser>$Config/SetByUser$</SetByUser>
               </WriteAction>
             </MemberModules>
             <Composition>

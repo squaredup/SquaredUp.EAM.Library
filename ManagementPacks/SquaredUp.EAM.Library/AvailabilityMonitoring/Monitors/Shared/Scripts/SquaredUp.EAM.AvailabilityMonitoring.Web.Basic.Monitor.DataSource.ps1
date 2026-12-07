@@ -84,7 +84,7 @@ $timeTaken = Measure-Command -Expression {
 	}
 	Catch {
 		# Treat exceptions as failures
-		$result = New-Object –TypeName PSObject –Prop (@{'Success'=$false;'Description'=$_.Exception.Message})
+		$result = New-Object -TypeName PSObject -Prop (@{'Success'=$false;'Description'=$_.Exception.Message})
 	}
 
 }
@@ -111,20 +111,20 @@ if( $result.GetType().FullName -eq "System.Boolean" ) {
 
 # If no Success property, assume ok
 #
-if ( -not( [bool]($result.PSobject.Properties.name -match "Success") ) ) {
-	$result | Add-Member –MemberType NoteProperty –Name Success –Value $true
+if ( -not( [bool]($result.PSobject.Properties.name -contains "Success") ) ) {
+	$result | Add-Member -MemberType NoteProperty -Name Success -Value $true
 }
 
 # If no Description property, add one so alert paramter replacement works
 #
-if ( -not ([bool]($result.PSobject.Properties.name -match "Description"))) {
+if ( -not ([bool]($result.PSobject.Properties.name -contains "Description"))) {
 	$result | Add-Member -MemberType NoteProperty -Name 'Description' -Value ''
 }
 
 # If no ResponseTime, set to measured time taken
 #
-if ( -not( [bool]($result.PSobject.Properties.name -match "ResponseTime") ) -or (($result.ResponseTime -as [double]) -eq $null ) ) {
-	$result | Add-Member –MemberType NoteProperty –Name ResponseTime –Value $timeTaken.TotalMilliseconds
+if ( -not( [bool]($result.PSobject.Properties.name -contains "ResponseTime") ) -or (($result.ResponseTime -as [double]) -eq $null ) ) {
+	$result | Add-Member -MemberType NoteProperty -Name ResponseTime -Value $timeTaken.TotalMilliseconds
 }
 
 # If ResponseTimeThreshold and success measure time
@@ -140,8 +140,8 @@ if ( $result.Success -and ($ResponseTimeThreshold -as [double]) -gt 0.0) {
 
 # If no Level property, assume error
 #
-if ( -not( [bool]($result.PSobject.Properties.name -match "Level") ) -and -not $result.Success ) {
-	$result | Add-Member –MemberType NoteProperty –Name Level –Value "error"
+if ( -not( [bool]($result.PSobject.Properties.name -contains "Level") ) -and -not $result.Success ) {
+	$result | Add-Member -MemberType NoteProperty -Name Level -Value "error"
 }
 
 # Save result into property bag
