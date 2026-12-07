@@ -2,8 +2,11 @@ name: '$(Rev:r)'
 stages:
   - stage: buildStage
     displayName: Build Stage
+    variables:
+      - name: aws.rolecredential.maxduration
+        value: "3600"
     pool:
-      vmImage: $(AGENT_VMIMAGE)
+      vmImage: windows-2022
       name: $(AGENT_POOL)
       demands:
         - msbuild
@@ -95,27 +98,18 @@ stages:
               targetPath: 'ManagementPacks\SquaredUp.EAM.Samples\bin\Release\SquaredUp.EAM.Samples.mpb'
               artifact: Enterprise.Application.Monitoring.Samples.MP
               publishLocation: pipeline
-          - powershell: |
-              try {
-                  Write-Host "Configuring AWS Credentials"
-                  aws configure set aws_access_key_id $env:AWS_ACCESS_KEY_ID
-                  aws configure set aws_secret_access_key $env:AWS_SECRET_ACCESS_KEY
-                  aws configure set default.region us-east-1
-                  Write-Host "Successfully Configured AWS Credentials"
-                  Write-Host "Starting Upload"
-                  aws s3 cp "$(System.DefaultWorkingDirectory)\ManagementPacks\SquaredUp.EAM.Library\bin\Release\SquaredUp.EAM.Library.mpb" "s3://cibuilds.squaredup/management-packs/Enterprise.Application.Monitoring.MP/$(EAM_MAJOR_VERSION).$(EAM_MINOR_VERSION).$(EAM_REVISION)/Enterprise.Application.Monitoring.MP-$(EAM_MAJOR_VERSION).$(EAM_MINOR_VERSION).$(EAM_REVISION)-$(BUILD_NUMBER).mpb"
-                  aws s3 cp "$(System.DefaultWorkingDirectory)\ManagementPacks\SquaredUp.EAM.Custom\bin\Release\SquaredUp.EAM.Custom.mpb" "s3://cibuilds.squaredup/management-packs/Enterprise.Application.Monitoring.MP/$(EAM_MAJOR_VERSION).$(EAM_MINOR_VERSION).$(EAM_REVISION)/Enterprise.Application.Monitoring.Overrides.MP-$(EAM_MAJOR_VERSION).$(EAM_MINOR_VERSION).$(EAM_REVISION)-$(BUILD_NUMBER).mpb"
-                  aws s3 cp "$(System.DefaultWorkingDirectory)\ManagementPacks\SquaredUp.EAM.Samples\bin\Release\SquaredUp.EAM.Samples.mpb" "s3://cibuilds.squaredup/management-packs/Enterprise.Application.Monitoring.MP/$(EAM_MAJOR_VERSION).$(EAM_MINOR_VERSION).$(EAM_REVISION)/Enterprise.Application.Monitoring.Samples.MP-$(EAM_MAJOR_VERSION).$(EAM_MINOR_VERSION).$(EAM_REVISION)-$(BUILD_NUMBER).mpb"
-                  Write-Host "Artifacts Uploaded to S3"
-              }
-              catch {
-                  Write-Host "Failed to Upload Artifact"
-                  Write-Host $_.scriptstackTrace
-                  Write-Host "Response : $_.Exception.Response"
-                  exit -1
-              }
-            workingDirectory: '$(System.DefaultWorkingDirectory)'
-            env:
-                AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
-                AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+          - task: AWSPowerShellModuleScript@1
             displayName: Upload Artifacts to S3
+            inputs:
+              awsCredentials: "aws-devops-oidc-federation"
+              regionName: "us-east-1"
+              scriptType: inline
+              workingDirectory: '$(System.DefaultWorkingDirectory)'
+              inlineScript: |
+                $ErrorActionPreference = 'Stop'
+                aws s3 cp "$(System.DefaultWorkingDirectory)\ManagementPacks\SquaredUp.EAM.Library\bin\Release\SquaredUp.EAM.Library.mpb" "s3://cibuilds.squaredup/management-packs/Enterprise.Application.Monitoring.MP/$(EAM_MAJOR_VERSION).$(EAM_MINOR_VERSION).$(EAM_REVISION)/Enterprise.Application.Monitoring.MP-$(EAM_MAJOR_VERSION).$(EAM_MINOR_VERSION).$(EAM_REVISION)-$(BUILD_NUMBER).mpb"
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                aws s3 cp "$(System.DefaultWorkingDirectory)\ManagementPacks\SquaredUp.EAM.Custom\bin\Release\SquaredUp.EAM.Custom.mpb" "s3://cibuilds.squaredup/management-packs/Enterprise.Application.Monitoring.MP/$(EAM_MAJOR_VERSION).$(EAM_MINOR_VERSION).$(EAM_REVISION)/Enterprise.Application.Monitoring.Overrides.MP-$(EAM_MAJOR_VERSION).$(EAM_MINOR_VERSION).$(EAM_REVISION)-$(BUILD_NUMBER).mpb"
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                aws s3 cp "$(System.DefaultWorkingDirectory)\ManagementPacks\SquaredUp.EAM.Samples\bin\Release\SquaredUp.EAM.Samples.mpb" "s3://cibuilds.squaredup/management-packs/Enterprise.Application.Monitoring.MP/$(EAM_MAJOR_VERSION).$(EAM_MINOR_VERSION).$(EAM_REVISION)/Enterprise.Application.Monitoring.Samples.MP-$(EAM_MAJOR_VERSION).$(EAM_MINOR_VERSION).$(EAM_REVISION)-$(BUILD_NUMBER).mpb"
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
